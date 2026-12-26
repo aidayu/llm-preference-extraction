@@ -180,6 +180,93 @@ make plot CSV_PATH=data/results/raw/evaluations/<model>/<timestamp>/evaluation_*
 make plot CSV_PATH=data/results/summary/comparison_results_macrof1.csv PLOT_COMPARE=1
 ```
 
+## 発話ごとの抽出
+
+`make extract` は、対話を丸ごと 1 回で LLM に渡します。長い会話では、ユーザーの発話を 1 件ずつ渡して抽出することもできます。プロンプトの定義・規則・見本とスキーマは対話ごとの抽出と同じで、変わるのは「この発話だけから抽出する」と伝える文だけです。
+
+### コードから使う
+
+```python
+from llm_preference_extraction.extractors import (
+    build_extraction_prompt,
+    create_client,
+    extract_preferences_per_utterance,
+    load_schema,
+)
+
+conversation = [
+    {"role": "user", "content": "I went to a hot pot place yesterday."},  # 0
+    {"role": "assistant", "content": "How was it?"},                      # 1
+    {"role": "user", "content": "I loved it!"},                           # 2
+]
+
+result = extract_preferences_per_utterance(
+    client=create_client(base_url="http://localhost:11434/v1"),  # OpenAI API なら create_client()
+    model_name="qwen3.8:27b",
+    dialogue_history=conversation,
+    dialogue_id=0,
+    system_prompt=build_extraction_prompt(),
+    schema=load_schema(),
+    context_size=4,  # 参考に渡す直前の会話の件数（既定 4）
+)
+```
+
+この会話では、ユーザーの発話が 2 件あるので LLM を 2 回呼びます。2 回目に渡す文は次のとおりです。
+
+```
+Extract preference from the TARGET utterance only.
+The CONTEXT is the earlier part of the dialogue. Use it only to understand what words such as "it" or "that" in the TARGET utterance refer to. Do not extract preferences from the CONTEXT.
+
+CONTEXT:
+User: I went to a hot pot place yesterday.
+System: How was it?
+
+TARGET utterance:
+User: I loved it!
+```
+
+結果は 1 つの dict にまとまります（値は例）。
+
+```python
+{
+    "dialogue_id": 0,
+    "user_id": "user",
+    "preferences": [
+        {"utterance_index": 2, "entity": "hot pot", "combined_axis": "liking__aesthetic_sensory",
+         "polarity": "positive", "intensity": "high", "context_tags": [], "original_mention": "I loved it"},
+    ],
+    "utterances": [
+        {"utterance_index": 0, "utterance": "I went to a hot pot place yesterday.", "chain_of_thought": "..."},
+        {"utterance_index": 2, "utterance": "I loved it!", "chain_of_thought": "..."},
+    ],
+    "failed_utterances": [],
+}
+```
+
+- `utterance_index` は、渡した会話の中での位置です。0 から始まり、システムの発話も数えます。
+- 抽出に失敗した発話は `failed_utterances` に位置が入り、`utterances` の該当する要素に `error` が付きます。残りの発話の抽出は続きます。
+- 同じ嗜好が複数の発話に出てきたときは、まとめずに両方を残します。
+- `role` が `user` 以外の発話は、すべて `System:` として参考に渡します。人物紹介のように会話ではない文は、除いてから渡してください。
+
+発話 1 件だけを抽出するときは `extract_preferences_from_utterance` を使います。発話どうしの抽出は互いに独立なので、並列に呼び出せます。
+
+```python
+result = extract_preferences_from_utterance(
+    client, model_name, utterance="I loved it!", dialogue_id=0,
+    system_prompt=system_prompt, schema=schema,
+    context=conversation[:2],  # この発話より前の会話。末尾の context_size 件だけを使う
+)
+```
+
+### 実験スクリプトで使う
+
+```bash
+make extract MODEL=qwen3.8:27b DATASET=data/ground_truth/dailydialog_annotated_integrated.json UNIT=utterance
+make extract MODEL=qwen3.8:27b DATASET=data/ground_truth/dailydialog_annotated_integrated.json UNIT=utterance CONTEXT_SIZE=2
+```
+
+`UNIT` を指定しなければ、今までどおり対話ごとに抽出します。結果の保存先と形は対話ごとのときと同じで、`make evaluate` でそのまま評価できます。発話ごとの結果ファイルには、`experiment_info` に `"extraction_unit": "utterance"` と `context_size` が入ります。
+
 ## 結果の保存先
 
 - 抽出結果: `data/results/raw/experiments/<model>/experiment_results_YYYYMMDD_HHMMSS.json`

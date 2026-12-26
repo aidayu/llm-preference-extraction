@@ -23,11 +23,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from llm_preference_extraction.extractors import (
+    DEFAULT_CONTEXT_SIZE,
     create_client,
     create_few_shot_examples,
     extract_preferences,
+    extract_preferences_per_utterance,
     load_prompt_template,
     load_schema,
+    parse_dialogue_text,
 )
 
 load_dotenv()
@@ -66,6 +69,16 @@ def load_dataset(dataset_path: Path) -> list:
         return json.load(f)
 
 
+def _validate_options(unit: str, context_size: int | None) -> None:
+    if unit not in ("dialogue", "utterance"):
+        raise ValueError("--unit は dialogue または utterance を指定してください")
+    if context_size is not None:
+        if unit == "dialogue":
+            raise ValueError("--context-size は --unit utterance の場合のみ指定できます")
+        if context_size < 0:
+            raise ValueError("--context-size は 0 以上で指定してください")
+
+
 def run_experiment(
     model_name: str = DEFAULT_MODEL_NAME,
     dataset_path: Path = DEFAULT_DATASET_PATH,
@@ -73,6 +86,8 @@ def run_experiment(
     api_key: str | None = None,
     save_dir: Path | None = DEFAULT_SAVE_DIR,
     few_shot_ids: list[int] | None = None,
+    unit: str = "dialogue",
+    context_size: int | None = None,
 ) -> list:
     """
     抽出実験を実行する
@@ -84,10 +99,16 @@ def run_experiment(
         api_key: APIキー
         save_dir: 結果を保存するディレクトリ
         few_shot_ids: Few-shot に使う dialogue_id（Noneなら FEW_SHOT_IDS）
+        unit: 抽出単位。対話ごと（dialogue、既定）または発話ごと（utterance）。
+        context_size: 参考にする直前の発話数（既定None、発話ごとでは4件）。
+            対話ごとでは指定不可。
 
     Returns:
         list: 抽出結果
     """
+    _validate_options(unit, context_size)
+    if unit == "utterance" and context_size is None:
+        context_size = DEFAULT_CONTEXT_SIZE
     few_shot_ids = list(FEW_SHOT_IDS if few_shot_ids is None else few_shot_ids)
 
     print(f"\n{'='*60}")
@@ -140,14 +161,25 @@ def run_experiment(
         dialogue_text = dialogue_data["original_dialogue"]
 
         # 抽出実行
-        extraction_result = extract_preferences(
-            client,
-            model_name,
-            dialogue_text,
-            dialogue_id,
-            system_prompt,
-            schema,
-        )
+        if unit == "utterance":
+            extraction_result = extract_preferences_per_utterance(
+                client,
+                model_name,
+                parse_dialogue_text(dialogue_text),
+                dialogue_id,
+                system_prompt,
+                schema,
+                context_size=context_size,
+            )
+        else:
+            extraction_result = extract_preferences(
+                client,
+                model_name,
+                dialogue_text,
+                dialogue_id,
+                system_prompt,
+                schema,
+            )
 
         # 元のアノテーションも保持
         result_with_annotation = {
@@ -172,6 +204,11 @@ def run_experiment(
         },
         "results": results,
     }
+
+    if unit == "utterance":
+        experiment_metadata["experiment_info"].update(
+            extraction_unit=unit, context_size=context_size
+        )
 
     if save_dir is not None:
         # 結果保存
@@ -198,6 +235,10 @@ def run_experiment(
         print(f"  - 抽出された嗜好数: {total_extracted}")
         print(f"  - Ground truth嗜好数: {total_ground_truth}")
 
+        if unit == "utterance":
+            failed = sum(len(r["extracted_preferences"]["failed_utterances"]) for r in results)
+            print(f"  - 抽出に失敗した発話数: {failed}")
+
     return experiment_metadata
 
 
@@ -218,7 +259,20 @@ if __name__ == "__main__":
         help=f"Few-shot に使う dialogue_id のカンマ区切り（既定: {','.join(map(str, FEW_SHOT_IDS))}）",
     )
 
+    parser.add_argument(
+        "--unit", choices=("dialogue", "utterance"), default="dialogue",
+        help="抽出単位（dialogue: 対話ごと、utterance: 発話ごと、既定: dialogue）",
+    )
+    parser.add_argument(
+        "--context-size", type=int, default=None,
+        help="参考にする直前の発話数（発話ごとの既定: 4件、対話ごとでは指定不可）",
+    )
+
     args = parser.parse_args()
+    try:
+        _validate_options(args.unit, args.context_size)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     model = args.model
     dataset_path = args.dataset
@@ -238,6 +292,8 @@ if __name__ == "__main__":
             api_key=model,
             save_dir=save_dir,
             few_shot_ids=few_shot_ids,
+            unit=args.unit,
+            context_size=args.context_size,
         )
     else:
         run_experiment(
@@ -247,4 +303,6 @@ if __name__ == "__main__":
             api_key=None,
             save_dir=save_dir,
             few_shot_ids=few_shot_ids,
+            unit=args.unit,
+            context_size=args.context_size,
         )

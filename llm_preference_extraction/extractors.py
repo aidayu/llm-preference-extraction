@@ -21,6 +21,9 @@ load_dotenv()
 # パッケージ同梱のプロンプト（インストール先からでも解決できるようリソース参照する）
 PROMPTS_DIR = files("llm_preference_extraction") / "prompts"
 
+# 発話ごとの抽出で参考に渡す、直前の会話の件数
+DEFAULT_CONTEXT_SIZE = 4
+
 
 def load_prompt_template(template_name: str = "few_shot_extract_template_cot.txt") -> str:
     """Few-shotプロンプトテンプレートを読み込む"""
@@ -170,6 +173,19 @@ def extract_preferences(
     Returns:
         抽出結果（JSON）
     """
+    user_message = f"Extract preference from this dialogue.\n\n{dialogue_text}"
+    return _request_extraction(client, model_name, user_message, dialogue_id, system_prompt, schema)
+
+
+def _request_extraction(
+    client: OpenAI,
+    model_name: str,
+    user_message: str,
+    dialogue_id: int,
+    system_prompt: str,
+    schema: dict,
+) -> dict:
+    """指定されたメッセージとスキーマで抽出を依頼し、結果またはエラーを返す。"""
     # GPT-5 / GPT-6 系は temperature を既定値(1)しか受け付けず、0 を渡すと 400 になる。
     # その場合はパラメータ自体を省略する（既定値が使われる）。
     kwargs = {}
@@ -181,10 +197,7 @@ def extract_preferences(
             model=model_name,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": f"Extract preference from this dialogue.\n\n{dialogue_text}",
-                },
+                {"role": "user", "content": user_message},
             ],
             response_format={"type": "json_schema", "json_schema": schema},
             **kwargs,
@@ -211,3 +224,175 @@ def format_dialogue_for_extraction(dialogue_history: list[dict]) -> str:
         role = "User" if msg["role"] == "user" else "System"
         lines.append(f"{role}: {msg['content']}")
     return "\n".join(lines)
+
+
+def parse_dialogue_text(dialogue_text: str) -> list[dict]:
+    """対話テキストを複数行の発話に対応した履歴に戻す。
+
+    Args:
+        dialogue_text: User: または System: で始まる対話。話者名のない行は直前の発話の続き。
+
+    Returns:
+        role（user または assistant）と content（発話本文）を持つ辞書のリスト。
+        古い順に並び、空文字の場合は空リストを返す。
+
+    Raises:
+        ValueError: 空文字以外で先頭行に話者名がない場合。
+    """
+    history = []
+    if not dialogue_text:
+        return history
+    for line in dialogue_text.split("\n"):
+        if line.startswith("User: "):
+            history.append({"role": "user", "content": line.removeprefix("User: ")})
+        elif line.startswith("System: "):
+            history.append({"role": "assistant", "content": line.removeprefix("System: ")})
+        elif history:
+            history[-1]["content"] += "\n" + line
+        else:
+            raise ValueError("対話の先頭には User: または System: が必要です")
+    return history
+
+
+def build_utterance_message(
+    utterance: str,
+    context: list[dict] | None = None,
+    context_size: int = DEFAULT_CONTEXT_SIZE,
+) -> str:
+    """対象発話と参照用の直前の会話を user メッセージにまとめる。
+
+    Args:
+        utterance: 抽出対象のユーザー発話
+        context: role（user または assistant）と content（発話本文）を持つ辞書のリスト。
+            対象発話を含めず、以前の会話を古い順に並べる。
+        context_size: context の末尾から使う件数（既定4件）。0なら参考を付けない。
+
+    Returns:
+        参考の会話と抽出対象を区別した user メッセージの文字列。
+
+    Raises:
+        ValueError: context_size が負の場合。
+    """
+    if context_size < 0:
+        raise ValueError("context_size は 0 以上で指定してください")
+    message = "Extract preference from the TARGET utterance only."
+    if context and context_size:
+        message += (
+            '\nThe CONTEXT is the earlier part of the dialogue. Use it only to understand '
+            'what words such as "it" or "that" in the TARGET utterance refer to. '
+            'Do not extract preferences from the CONTEXT.'
+            f"\n\nCONTEXT:\n{format_dialogue_for_extraction(context[-context_size:])}"
+        )
+    return f"{message}\n\nTARGET utterance:\nUser: {utterance}"
+
+
+def extract_preferences_from_utterance(
+    client: OpenAI,
+    model_name: str,
+    utterance: str,
+    dialogue_id: int,
+    system_prompt: str,
+    schema: dict,
+    context: list[dict] | None = None,
+    context_size: int = DEFAULT_CONTEXT_SIZE,
+) -> dict:
+    """ユーザーの発話1件から嗜好を抽出する。
+
+    Args:
+        client: OpenAI クライアント
+        model_name: 使用するモデル名
+        utterance: 抽出対象のユーザー発話
+        dialogue_id: 対話ID
+        system_prompt: システムプロンプト
+        schema: JSONスキーマ
+        context: role（user または assistant）と content（発話本文）を持つ辞書のリスト。
+            対象発話を含めず、以前の会話を古い順に並べる。
+        context_size: context の末尾から使う件数（既定4件）。0なら参考を付けない。
+
+    Returns:
+        成功時はモデルが schema に沿って返した JSON をそのまま返す。
+        返り値の形式は extract_preferences と同じ。
+        リクエストや JSON 読み取りの失敗時は error が付き、preferences は空リスト。
+
+    Raises:
+        ValueError: context_size が負の場合。
+    """
+    message = build_utterance_message(utterance, context, context_size)
+    return _request_extraction(client, model_name, message, dialogue_id, system_prompt, schema)
+
+
+def extract_preferences_per_utterance(
+    client: OpenAI,
+    model_name: str,
+    dialogue_history: list[dict],
+    dialogue_id: int,
+    system_prompt: str,
+    schema: dict,
+    context_size: int = DEFAULT_CONTEXT_SIZE,
+) -> dict:
+    """ユーザー発話ごとに抽出し、対話中の位置を付けて集約する。
+
+    Args:
+        client: OpenAI クライアント
+        model_name: 使用するモデル名
+        dialogue_history: role（user または assistant）と content（発話本文）を持つ
+            辞書を古い順に並べたリスト。
+        dialogue_id: 対話ID
+        system_prompt: システムプロンプト
+        schema: JSONスキーマ
+        context_size: 対象発話より前の会話の末尾から使う件数（既定4件）。
+            0なら参考を付けない。
+
+    Returns:
+        dialogue_id、user_id、preferences、utterances、failed_utterances を持つ辞書。
+        utterance_index はシステム発話も数えた dialogue_history 中の0始まりの位置。
+        preferences はこの位置を付けた嗜好を古い順に並べ、同じ嗜好もまとめない。
+        utterances には各ユーザー発話の utterance_index、utterance、chain_of_thought
+        を記録する。失敗時はその発話に error を付け、位置を failed_utterances に追加して
+        次の発話に進む。最上位には error を付けない。
+
+    Raises:
+        ValueError: context_size が負の場合（空の会話を含む）。
+    """
+    if context_size < 0:
+        raise ValueError("context_size は 0 以上で指定してください")
+    preferences = []
+    utterances = []
+    failed_utterances = []
+    for index, message in enumerate(dialogue_history):
+        if message["role"] != "user":
+            continue
+        result = extract_preferences_from_utterance(
+            client, model_name, message["content"], dialogue_id, system_prompt, schema,
+            context=dialogue_history[:index],
+            context_size=context_size,
+        )
+        if not isinstance(result, dict):
+            result = {"error": "抽出結果が辞書ではありません。"}
+        elif "error" not in result:
+            if not isinstance(result.get("preferences"), list):
+                result = {**result, "error": "preferences がリストではありません。"}
+            elif not all(isinstance(pref, dict) for pref in result["preferences"]):
+                result = {**result, "error": "preferences に辞書以外の要素があります。"}
+
+        record = {
+            "utterance_index": index,
+            "utterance": message["content"],
+            "chain_of_thought": result.get("chain_of_thought", ""),
+        }
+        if "error" in result:
+            record["error"] = result["error"]
+            failed_utterances.append(index)
+        else:
+            preferences.extend(
+                {**pref, "utterance_index": index} for pref in result["preferences"]
+            )
+        utterances.append(record)
+
+    return {
+        "dialogue_id": dialogue_id,
+        "user_id": "user",
+        "preferences": preferences,
+        "utterances": utterances,
+        "failed_utterances": failed_utterances,
+    }

@@ -66,7 +66,7 @@ app:
 MODEL ?= gpt-4o-mini
 .PHONY: extract
 extract:
-	$(PYTHON_INTERPRETER) experiments/run_extraction.py --model $(MODEL) --dataset $(DATASET) --save-dir $(SAVE_DIR)
+	$(PYTHON_INTERPRETER) experiments/run_extraction.py --model $(MODEL) --dataset $(DATASET) --save-dir $(SAVE_DIR)$(if $(UNIT), --unit $(UNIT),)$(if $(CONTEXT_SIZE), --context-size $(CONTEXT_SIZE),)
 
 ## 評価実行
 .PHONY: evaluate
